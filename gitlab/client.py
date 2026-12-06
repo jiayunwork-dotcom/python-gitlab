@@ -41,6 +41,81 @@ _PAGINATION_URL = (
     f"api-usage.html#pagination"
 )
 
+_AUTH_CHANGED_MSG = (
+    "The GitLab authentication identity changed while this request was in "
+    "progress. The response belongs to the previous authentication and is "
+    "discarded."
+)
+
+# Request methods on a ``Gitlab`` instance that must be refused when used
+# through an authentication-bound view whose identity is no longer current.
+_REQUEST_METHODS = frozenset(
+    {
+        "http_request",
+        "http_get",
+        "http_head",
+        "http_list",
+        "http_post",
+        "http_put",
+        "http_patch",
+        "http_delete",
+    }
+)
+
+
+class _AuthBoundGitlab:
+    """A restricted view of a :class:`Gitlab` connection tied to one identity.
+
+    It behaves like the wrapped connection for configuration access but
+    refuses to issue any request once the connection's authentication
+    identity has changed (for example after
+    :meth:`Gitlab.rotate_private_token`). This is what makes managers
+    attached to objects created before a token swap fail instead of silently
+    issuing requests under the new identity.
+    """
+
+    def __init__(self, gl: Gitlab, auth_generation: int) -> None:
+        self._gl = gl
+        self._auth_generation = auth_generation
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"_gl": self._gl, "_auth_generation": self._auth_generation}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+
+    def __eq__(self, other: object) -> bool:
+        return self._gl == other
+
+    def __hash__(self) -> int:
+        return hash(self._gl)
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} generation={self._auth_generation}>"
+
+    def _check_auth_generation(self, generation: int) -> None:
+        self._gl._check_auth_generation(generation)
+
+    def _bind_auth_generation(self, auth_generation: int) -> _AuthBoundGitlab:
+        return self._gl._bind_auth_generation(auth_generation)
+
+    def __getattr__(self, name: str) -> Any:
+        # Guard against recursion when the instance state has not been set
+        # yet (for example while unpickling).
+        if name == "_gl":
+            raise AttributeError(name)
+        target = getattr(self._gl, name)
+        if name not in _REQUEST_METHODS:
+            return target
+
+        generation = self._auth_generation
+
+        def request(*args: Any, **kwargs: Any) -> Any:
+            self._gl._check_auth_generation(generation)
+            return target(*args, **kwargs)
+
+        return request
+
 
 class Gitlab:
     """Represents a GitLab server connection.
@@ -64,11 +139,18 @@ class Gitlab:
             or 52x responses. Defaults to False.
         keep_base_url: keep user-provided base URL for pagination if it
             differs from response headers
+        private_token_rotation: Enable in-place rotation of the private token
+            via :meth:`rotate_private_token`. When enabled, only
+            ``private_token`` authentication is accepted and both the initial
+            and the new token must be non-empty strings without whitespace.
+            Defaults to False.
 
     Keyword Args:
         requests.Session session: HTTP Requests Session
         RequestsBackend backend: Backend that will be used to make http requests
     """
+
+    _auth: requests.auth.AuthBase | None
 
     def __init__(
         self,
@@ -87,6 +169,7 @@ class Gitlab:
         user_agent: str = gitlab.const.USER_AGENT,
         retry_transient_errors: bool = False,
         keep_base_url: bool = False,
+        private_token_rotation: bool = False,
         **kwargs: Any,
     ) -> None:
         self._api_version = str(api_version)
@@ -104,12 +187,18 @@ class Gitlab:
         #: Whether SSL certificates should be validated
         self.ssl_verify = ssl_verify
 
+        # Each authentication identity gets a monotonically increasing
+        # generation so that in-flight requests created under a previous
+        # identity can be detected and discarded when the identity changes.
+        self._auth_generation = 0
+        self._private_token_rotation = private_token_rotation
+
         self.private_token = private_token
         self.http_username = http_username
         self.http_password = http_password
         self.oauth_token = oauth_token
         self.job_token = job_token
-        self._set_auth_info()
+        self._set_auth_info(private_token_rotation=private_token_rotation)
 
         #: Create a session object for requests
         _backend: type[_backends.DefaultBackend] = kwargs.pop(
@@ -387,8 +476,15 @@ class Gitlab:
 
         The `user` attribute will hold a `gitlab.objects.CurrentUser` object on
         success.
+
+        If the authentication identity changes while the request is in
+        progress, :class:`gitlab.exceptions.GitlabAuthenticationChangedError`
+        is raised and the stale user is not written to ``self.user``.
         """
-        self.user = self._objects.CurrentUserManager(self).get()
+        auth_generation = self._auth_generation
+        user = self._objects.CurrentUserManager(self).get()
+        self._check_auth_generation(auth_generation)
+        self.user = user
 
         if hasattr(self.user, "web_url") and hasattr(self.user, "username"):
             self._check_url(self.user.web_url, path=self.user.username)
@@ -486,7 +582,34 @@ class Gitlab:
             assert not isinstance(result, requests.Response)
         return result
 
-    def _set_auth_info(self) -> None:
+    @staticmethod
+    def _validate_private_token(token: object, *, label: str) -> None:
+        """Ensure a private token is a non-empty string without whitespace."""
+        if (
+            not isinstance(token, str)
+            or not token
+            or any(char.isspace() for char in token)
+        ):
+            raise ValueError(f"{label} must be a non-empty string without whitespace")
+
+    def _set_auth_info(self, *, private_token_rotation: bool = False) -> None:
+        auth: requests.auth.AuthBase | None = None
+        if private_token_rotation:
+            # Rotation only makes sense for private token authentication.
+            if (
+                self.oauth_token
+                or self.job_token
+                or self.http_username
+                or (self.http_password)
+            ):
+                raise ValueError(
+                    "private_token_rotation only supports private token "
+                    "authentication"
+                )
+            self._validate_private_token(self.private_token, label="private_token")
+            self._auth = _backends.PrivateTokenAuth(cast(str, self.private_token))
+            return
+
         tokens = [
             token
             for token in [self.private_token, self.oauth_token, self.job_token]
@@ -507,20 +630,68 @@ class Gitlab:
                 "authentication should be defined"
             )
 
-        self._auth: requests.auth.AuthBase | None = None
         if self.private_token:
-            self._auth = _backends.PrivateTokenAuth(self.private_token)
+            auth = _backends.PrivateTokenAuth(self.private_token)
 
         if self.oauth_token:
-            self._auth = _backends.OAuthTokenAuth(self.oauth_token)
+            auth = _backends.OAuthTokenAuth(self.oauth_token)
 
         if self.job_token:
-            self._auth = _backends.JobTokenAuth(self.job_token)
+            auth = _backends.JobTokenAuth(self.job_token)
 
         if self.http_username and self.http_password:
-            self._auth = requests.auth.HTTPBasicAuth(
-                self.http_username, self.http_password
+            auth = requests.auth.HTTPBasicAuth(self.http_username, self.http_password)
+
+        self._auth = auth
+
+    def _check_auth_generation(self, generation: int) -> None:
+        """Raise if the authentication identity changed since ``generation``.
+
+        This is used to discard responses, transport errors and results that
+        belong to an authentication identity which has since been replaced.
+        """
+        if generation != self._auth_generation:
+            raise gitlab.exceptions.GitlabAuthenticationChangedError(_AUTH_CHANGED_MSG)
+
+    def _bind_auth_generation(self, auth_generation: int) -> _AuthBoundGitlab:
+        """Return a view of this connection bound to ``auth_generation``."""
+        return _AuthBoundGitlab(self, auth_generation)
+
+    def rotate_private_token(self, new_token: str) -> None:
+        """Switch the client to a new private token without any network call.
+
+        The current authentication identity is replaced immediately: in-flight
+        requests that were started with the previous token raise
+        :class:`gitlab.exceptions.GitlabAuthenticationChangedError` when they
+        complete or fail, and objects/iterators bound to the previous identity
+        refuse to make new requests. ``self.user`` is reset to ``None`` and the
+        next request uses ``new_token``.
+
+        Args:
+            new_token: The new private token. Must be a non-empty string
+                without whitespace.
+
+        Raises:
+            ValueError: If rotation was not enabled at initialization, if the
+                new token is invalid, or if the client does not use private
+                token authentication. No state is changed when this happens.
+
+        Returns:
+            None
+        """
+        if not self._private_token_rotation:
+            raise ValueError(
+                "private token rotation is not enabled for this Gitlab instance. "
+                "Pass private_token_rotation=True when initializing it."
             )
+        self._validate_private_token(new_token, label="new_token")
+
+        # No state was changed before the validation. Switch the identity by
+        # bumping the generation so that stale requests can be detected.
+        self.private_token = new_token
+        self._auth = _backends.PrivateTokenAuth(new_token)
+        self._auth_generation += 1
+        self.user = None
 
     def enable_debug(self, mask_credentials: bool = True) -> None:
         import logging
@@ -723,7 +894,18 @@ class Gitlab:
             retry_transient_errors=retry_transient_errors,
         )
 
+        # Remember which authentication identity this request was started
+        # under. If the identity changes before this request completes (for
+        # example because of a token rotation), the response or transport
+        # error belongs to the old identity and must be discarded rather than
+        # delivered or retried.
+        auth_generation = self._auth_generation
+
         while True:
+            # A retry (including the sleep done by ``Retry``) must still
+            # belong to the identity the request was started under. If the
+            # identity changed, refuse instead of retrying with the new token.
+            self._check_auth_generation(auth_generation)
             try:
                 result = self._backend.http_request(
                     method=verb,
@@ -737,9 +919,20 @@ class Gitlab:
                     **opts,
                 )
             except (requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
+                self._check_auth_generation(auth_generation)
                 if retry.handle_retry():
                     continue
                 raise
+            except requests.exceptions.RequestException as exc:
+                # Any other transport-layer error (for example read timeouts)
+                # belongs to the identity the request was started under.
+                try:
+                    self._check_auth_generation(auth_generation)
+                except gitlab.exceptions.GitlabAuthenticationChangedError as changed:
+                    raise changed from exc
+                raise
+
+            self._check_auth_generation(auth_generation)
 
             self._check_redirects(result.response)
 
@@ -1156,6 +1349,11 @@ class GitlabList:
         **kwargs: Any,
     ) -> None:
         self._gl = gl
+        # Bind this list to the authentication identity it was created under.
+        # If the identity changes later, fetching the next page raises
+        # GitlabAuthenticationChangedError through this bound view.
+        self._auth_generation = gl._auth_generation
+        self._request_gl = gl._bind_auth_generation(self._auth_generation)
 
         # Preserve kwargs for subsequent queries
         self._kwargs = kwargs.copy()
@@ -1170,7 +1368,9 @@ class GitlabList:
         self, url: str, query_data: dict[str, Any] | None = None, **kwargs: Any
     ) -> None:
         query_data = query_data or {}
-        result = self._gl.http_request("get", url, query_data=query_data, **kwargs)
+        result = self._request_gl.http_request(
+            "get", url, query_data=query_data, **kwargs
+        )
         try:
             next_url = result.links["next"]["url"]
         except KeyError:
@@ -1250,6 +1450,10 @@ class GitlabList:
         return self.next()
 
     def next(self) -> dict[str, Any]:
+        # Even items already buffered locally must not be delivered once the
+        # authentication identity this list was created under has changed.
+        self._gl._check_auth_generation(self._auth_generation)
+
         try:
             item = self._data[self._current]
             self._current += 1

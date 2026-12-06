@@ -38,6 +38,15 @@ class GitlabAuthenticationError(GitlabError):
     pass
 
 
+class GitlabAuthenticationChangedError(GitlabAuthenticationError):
+    """Raised when a request was started under an authentication identity that
+    has since changed (for example through :meth:`Gitlab.rotate_private_token`).
+
+    The response (or transport error) belongs to the previous identity and is
+    therefore discarded.
+    """
+
+
 class RedirectError(GitlabError):
     pass
 
@@ -356,6 +365,7 @@ def on_http_error(error: type[Exception]) -> Callable[[__F], __F]:
 __all__ = [
     "GitlabActivateError",
     "GitlabAttachFileError",
+    "GitlabAuthenticationChangedError",
     "GitlabAuthenticationError",
     "GitlabBanError",
     "GitlabBlockError",

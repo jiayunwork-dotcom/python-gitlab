@@ -282,7 +282,7 @@ class UpdateMixin(base.RESTManager[base.TObjCls]):
             http_method = self.gitlab.http_post
         elif self._update_method is UpdateMethod.PATCH:
             # only patch uses required kwargs, so our types are a bit misaligned
-            http_method = self.gitlab.http_patch  # type: ignore[assignment]
+            http_method = self.gitlab.http_patch
         else:
             http_method = self.gitlab.http_put
         return http_method

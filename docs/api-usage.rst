@@ -93,6 +93,67 @@ automated workflows as linked above or obtain a session cookie from your browser
 For a python example of password authentication using the ROPC-based OAuth2
 flow, see `this Ansible snippet <https://github.com/ansible-collections/community.general/blob/1c06e237c8100ac30d3941d5a3869a4428ba2974/plugins/module_utils/gitlab.py#L86-L92>`_.
 
+Private token rotation
+----------------------
+
+If the token for the current user changes (for example because your
+automation rotates personal access tokens), you can switch the client to the
+new token in place, without creating a new ``gitlab.Gitlab`` object or making
+an authentication request:
+
+.. code-block:: python
+
+   # Opt in at initialization. Only private token authentication is accepted.
+   gl = gitlab.Gitlab(
+       'https://gitlab.example.com',
+       private_token=old_token,
+       private_token_rotation=True,
+   )
+
+   # Switch to the new token. This performs no network request and returns
+   # None. ``gl.user`` is reset to None and subsequent requests use new_token.
+   gl.rotate_private_token(new_token)
+
+The new token must be a non-empty string without whitespace. Rotation can
+also switch back to a token that was used before.
+
+Rotation is immediate. Anything whose work began under the old token is
+discarded rather than delivered under the new identity:
+
+* In-flight requests that complete or fail after the switch raise
+  ``gitlab.exceptions.GitlabAuthenticationChangedError`` instead of
+  returning a response; transport errors are not retried.
+* Paginators returned by ``gl.projects.list(iterator=True)`` before the
+  switch raise the same error on the next ``next()`` call. Buffered items are
+  not delivered and the next page is not requested.
+* Objects created before the switch keep their readable attributes, but any
+  request made through their managers (including managers accessed for the
+  first time after the switch) raises the error before contacting the server.
+  Call ``gl.auth()`` again after rotating to get a fresh ``gl.user``.
+
+.. code-block:: python
+
+   import gitlab
+
+   gl = gitlab.Gitlab(
+       'https://gitlab.example.com',
+       private_token=old_token,
+       private_token_rotation=True,
+   )
+   gl.auth()
+   user = gl.user
+   projects = gl.projects.list(iterator=True)
+   first = next(projects)
+
+   gl.rotate_private_token(new_token)
+
+   first.name                    # still readable
+   next(projects)                # raises GitlabAuthenticationChangedError
+   user.emails.list(get_all=True)  # raises GitlabAuthenticationChangedError
+
+   gl.auth()                     # authenticate with the new token
+   gl.user.emails.list(get_all=True)  # works
+
 Managers
 ========
 

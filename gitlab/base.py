@@ -13,7 +13,7 @@ import gitlab
 from gitlab import types as g_types
 from gitlab.exceptions import GitlabParsingError
 
-from .client import Gitlab, GitlabList
+from .client import _AuthBoundGitlab, Gitlab, GitlabList
 
 __all__ = ["RESTObject", "RESTObjectList", "RESTManager"]
 
@@ -47,6 +47,7 @@ class RESTObject:
     _repr_attr: str | None = None
     _updated_attrs: dict[str, Any]
     _lazy: bool
+    _auth_generation: int
     manager: RESTManager[Any]
 
     def __init__(
@@ -71,6 +72,10 @@ class RESTObject:
                 "_module": importlib.import_module(self.__module__),
                 "_created_from_list": created_from_list,
                 "_lazy": lazy,
+                # Pin this object to the authentication identity in effect when
+                # it was created. Child managers created for it (including
+                # ones accessed after a token rotation) stay bound to it.
+                "_auth_generation": manager._auth_generation,
             }
         )
         self.__dict__["_parent_attrs"] = self.manager.parent_attrs
@@ -215,7 +220,14 @@ class RESTObject:
             if cls_name == "RESTManager" or not cls_name.endswith("Manager"):
                 continue
             cls = getattr(self._module, cls_name)
-            manager = cls(self.manager.gitlab, parent=self)
+            # Managers created for this object are bound to the authentication
+            # identity this object was created under. If the connection's
+            # identity has since changed, using them raises
+            # GitlabAuthenticationChangedError before any request is sent.
+            manager = cls(
+                self.manager.gitlab._bind_auth_generation(self._auth_generation),
+                parent=self,
+            )
             # Since we have our own __setattr__ method, we can't use setattr()
             self.__dict__[attr] = manager
 
@@ -356,9 +368,22 @@ class RESTManager(Generic[TObjCls]):
     _computed_path: str
     _parent: RESTObject | None
     _parent_attrs: dict[str, Any]
-    gitlab: Gitlab
+    gitlab: Gitlab | _AuthBoundGitlab
 
-    def __init__(self, gl: Gitlab, parent: RESTObject | None = None) -> None:
+    @property
+    def _auth_generation(self) -> int:
+        """The authentication identity requests from this manager belong to.
+
+        For a manager bound to an :class:`_AuthBoundGitlab` this is the fixed
+        generation it was created under. For a manager created directly on the
+        connection this follows the connection's current generation, so
+        ``gl.projects`` etc. keep working after a token rotation.
+        """
+        return self.gitlab._auth_generation
+
+    def __init__(
+        self, gl: Gitlab | _AuthBoundGitlab, parent: RESTObject | None = None
+    ) -> None:
         """REST manager constructor.
 
         Args:
