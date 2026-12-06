@@ -50,6 +50,17 @@ def gl():
 
 
 @pytest.fixture
+def gl_managed():
+    return gitlab.Gitlab(
+        "http://localhost",
+        private_token="private_token",
+        ssl_verify=True,
+        api_version="4",
+        managed_artifact_streams=True,
+    )
+
+
+@pytest.fixture
 def gl_retry():
     return gitlab.Gitlab(
         "http://localhost",

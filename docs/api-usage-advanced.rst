@@ -41,6 +41,13 @@ properly closed when you exit a ``with`` block:
    The context manager will also close the custom ``Session`` object you might
    have used to build the ``Gitlab`` instance.
 
+When the client is created with ``managed_artifact_streams=True`` the context
+manager additionally owns the lifecycle of streamed job-artifact downloads
+(``ProjectJob.artifacts`` and ``ProjectJob.artifact`` with ``iterator=True`` or
+``streamed=True``). Those streams can only be started inside a ``with`` block
+and their HTTP responses are closed when the block is exited. See
+:ref:`streaming_example` for details.
+
 netrc authentication
 --------------------
 

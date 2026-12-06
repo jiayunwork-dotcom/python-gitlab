@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable, Iterator
 from typing import Any, BinaryIO, cast, TYPE_CHECKING
 from urllib import parse
 
@@ -13,7 +14,8 @@ import gitlab
 import gitlab.config
 import gitlab.const
 import gitlab.exceptions
-from gitlab import _backends, utils
+from gitlab import _artifact_streams, _backends, utils
+from gitlab._artifact_streams import _ArtifactStreamManager
 
 try:
     import gql
@@ -144,6 +146,13 @@ class Gitlab:
             ``private_token`` authentication is accepted and both the initial
             and the new token must be non-empty strings without whitespace.
             Defaults to False.
+        managed_artifact_streams: When True, streamed job-artifact downloads
+            (``ProjectJob.artifacts`` and ``ProjectJob.artifact`` with
+            ``iterator=True`` or ``streamed=True``) can only be started while
+            the client is used as a context manager (``with gl:``) and their
+            underlying HTTP responses are closed when the stream finishes or
+            when the context is exited. Defaults to False, which keeps the
+            legacy unmanaged behavior.
 
     Keyword Args:
         requests.Session session: HTTP Requests Session
@@ -170,6 +179,7 @@ class Gitlab:
         retry_transient_errors: bool = False,
         keep_base_url: bool = False,
         private_token_rotation: bool = False,
+        managed_artifact_streams: bool = False,
         **kwargs: Any,
     ) -> None:
         self._api_version = str(api_version)
@@ -210,6 +220,13 @@ class Gitlab:
         self.per_page = per_page
         self.pagination = pagination
         self.order_by = order_by
+
+        #: Whether streamed job-artifact downloads are bound to ``with gl:``
+        self.managed_artifact_streams = managed_artifact_streams
+        # Tracks the streamed artifact responses owned by the active context.
+        # It is always present so that unpickled or legacy-constructed clients
+        # keep working; it only enforces rules when the feature is enabled.
+        self._artifact_stream_manager = _ArtifactStreamManager()
 
         # We only support v4 API at this time
         if self._api_version not in ("4",):
@@ -305,9 +322,15 @@ class Gitlab:
         """See :class:`~gitlab.v4.objects.ApplicationStatisticsManager`"""
 
     def __enter__(self) -> Gitlab:
+        if self.managed_artifact_streams:
+            self._artifact_stream_manager.enter()
         return self
 
     def __exit__(self, *args: Any) -> None:
+        if self.managed_artifact_streams:
+            # Release every streamed artifact response owned by this context.
+            # This never blocks on in-flight reads or callbacks.
+            self._artifact_stream_manager.exit()
         self.session.close()
 
     def __getstate__(self) -> dict[str, Any]:
@@ -317,6 +340,10 @@ class Gitlab:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
+        # Locks and tracked streams are not picklable; a restored client starts
+        # outside of any context.
+        if not hasattr(self, "_artifact_stream_manager"):
+            self._artifact_stream_manager = _ArtifactStreamManager()
         # We only support v4 API at this time
         if self._api_version not in ("4",):
             raise ModuleNotFoundError(
@@ -802,6 +829,43 @@ class Gitlab:
                     target=target,
                 )
             )
+
+    def open_artifact_stream(
+        self,
+        path: str,
+        action: Callable[[bytes], Any] | None,
+        chunk_size: int,
+        *,
+        iterator: bool,
+        **kwargs: Any,
+    ) -> Iterator[Any] | None:
+        """Start a context-managed streamed job-artifact download.
+
+        Only used when the client was created with
+        ``managed_artifact_streams=True``. Both ``iterator=True`` and
+        ``streamed=True`` downloads go through this method, which refuses to
+        issue the request unless the client is currently inside a ``with``
+        block and binds the response lifecycle to that block.
+
+        Args:
+            path: API path of the artifact to download.
+            action: Callback receiving each non-empty chunk.
+            chunk_size: Maximum size of each chunk.
+            iterator: When True return a managed chunk iterator instead of
+                running the callback loop.
+            **kwargs: Extra options to send to the server (e.g. sudo).
+
+        Raises:
+            RuntimeError: If the client is not currently used as a context
+                manager. No request is sent in that case.
+
+        Returns:
+            A managed chunk iterator in iterator mode, or ``None`` after the
+            callback loop completed.
+        """
+        return _artifact_streams.open_managed_artifact_stream(
+            self, path, action, chunk_size, iterator=iterator, **kwargs
+        )
 
     def http_request(
         self,

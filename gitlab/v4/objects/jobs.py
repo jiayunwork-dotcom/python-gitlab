@@ -179,13 +179,8 @@ class ProjectJob(RefreshMixin, RESTObject):
             The artifacts if `streamed` is False, None otherwise.
         """
         path = f"{self.manager.path}/{self.encoded_id}/artifacts"
-        result = self.manager.gitlab.http_get(
-            path, streamed=streamed, raw=True, **kwargs
-        )
-        if TYPE_CHECKING:
-            assert isinstance(result, requests.Response)
-        return utils.response_content(
-            result, streamed, action, chunk_size, iterator=iterator
+        return self._download_artifact(
+            path, streamed, action, chunk_size, iterator=iterator, **kwargs
         )
 
     @overload
@@ -258,9 +253,34 @@ class ProjectJob(RefreshMixin, RESTObject):
             The artifacts if `streamed` is False, None otherwise.
         """
         path = f"{self.manager.path}/{self.encoded_id}/artifacts/{path}"
-        result = self.manager.gitlab.http_get(
-            path, streamed=streamed, raw=True, **kwargs
+        return self._download_artifact(
+            path, streamed, action, chunk_size, iterator=iterator, **kwargs
         )
+
+    def _download_artifact(
+        self,
+        path: str,
+        streamed: bool,
+        action: Callable[..., Any] | None,
+        chunk_size: int,
+        *,
+        iterator: bool,
+        **kwargs: Any,
+    ) -> bytes | Iterator[Any] | None:
+        """Shared download logic for the artifacts and artifact endpoints.
+
+        When the client was created with ``managed_artifact_streams=True`` any
+        streamed download (``iterator=True`` or ``streamed=True``) is bound to
+        the client's context manager. Non-streaming downloads keep returning
+        the full content as ``bytes`` and are usable outside of a context.
+        """
+        gl = self.manager.gitlab
+        if gl.managed_artifact_streams and (iterator or streamed):
+            return gl.open_artifact_stream(
+                path, action, chunk_size, iterator=iterator, **kwargs
+            )
+
+        result = gl.http_get(path, streamed=streamed, raw=True, **kwargs)
         if TYPE_CHECKING:
             assert isinstance(result, requests.Response)
         return utils.response_content(

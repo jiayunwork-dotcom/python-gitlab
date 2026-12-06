@@ -293,6 +293,59 @@ the entire content server-side first::
         artifact_bytes_iterator = build_or_job.artifacts(iterator=True)
         return StreamingResponse(artifact_bytes_iterator, media_type="application/zip")
 
+Managed streamed downloads
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A streamed download keeps the underlying HTTP connection open until the whole
+body is read. If you only read part of the stream (or an error interrupts the
+read) and then leave the ``with`` block, the connection can be leaked.
+
+Create the client with ``managed_artifact_streams=True`` to bind streamed
+``artifacts()`` and ``artifact()`` downloads to the client's context manager::
+
+    gl = gitlab.Gitlab(host, token, managed_artifact_streams=True)
+    with gl:
+        build_or_job = gl.projects.get(project_id).jobs.get(job_id)
+        artifact_bytes_iterator = build_or_job.artifacts(iterator=True)
+        ...
+
+When this option is enabled:
+
+* A streamed download (``iterator=True`` **or** ``streamed=True``) can only be
+  started while the client is inside a ``with`` block. Calling one outside of a
+  block raises :class:`RuntimeError` without sending any request. Plain
+  (non-streaming) calls still return ``bytes`` and are not affected.
+* The same client cannot be entered twice while a context is active; doing so
+  raises :class:`RuntimeError`. Streams opened before the failed re-entry keep
+  working. Re-entering the client after an exit is supported.
+* The iterator yields chunks on each ``next()`` call and can be closed
+  explicitly with ``close()``. Reading to the end, calling ``close()``, or a
+  read/callback error all close the underlying response. Iterating or closing a
+  finished iterator is harmless.
+* When the context is exited, every streamed response it owns is closed without
+  waiting for an in-flight read or callback to return. Chunks that have not been
+  delivered to your ``next()`` caller or ``action`` callback yet are not
+  delivered. Using such a stream afterwards raises :class:`RuntimeError`.
+
+Iterator example::
+
+    with gl:
+        with open("archive.zip", "wb") as f:
+            for chunk in build_or_job.artifacts(iterator=True):
+                f.write(chunk)
+
+Callback example (the callback is invoked in the calling thread, only with
+non-empty chunks, and reading resumes only after it returns)::
+
+    with gl:
+        with open("archive.zip", "wb") as f:
+            build_or_job.artifacts(streamed=True, action=f.write)
+
+.. note::
+
+   When the option is omitted or set to ``False`` both methods keep their
+   historical, unmanaged behavior and can be used without a context manager.
+
 Delete all artifacts of a project that can be deleted::
 
   project.artifacts.delete()
