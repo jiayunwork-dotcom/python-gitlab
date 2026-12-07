@@ -73,6 +73,45 @@ as described in the ``requests`` documentation.
 Reference:
 https://requests.readthedocs.io/en/latest/user/advanced/#proxies
 
+Restricting REST requests to the configured origin
+--------------------------------------------------
+
+When CI jobs reach GitLab through a proxy, responses and pagination links
+can point at addresses you do not want your tokens sent to. Enable the
+REST origin guard to only ever send requests to the origin (scheme, host
+and port) of the configured URL:
+
+.. code-block:: python
+
+   import gitlab
+
+   gl = gitlab.Gitlab(
+       "https://gitlab.example.com",
+       private_token="secret-token",
+       rest_origin_guard=True,
+   )
+
+The configured URL must be an absolute HTTP(S) URL with a host and without
+a username or password, or a ``ValueError`` is raised. The initial request,
+retries and redirects are checked. Only ``GET`` and ``HEAD`` requests
+follow ``301``/``302``/``303``/``307``/``308`` redirects, keeping their
+method, at most 3 hops per request. A refused request raises
+``gitlab.exceptions.GitlabOriginError`` and is never sent.
+
+Iterators returned by ``list(..., iterator=True)`` report whether the next
+page may be fetched through ``next_link_status``: ``"end"`` (no next page),
+``"ready"`` (the next page address is allowed) or ``"blocked"`` (the guard
+refuses it). Reading the status performs no request; fetching a blocked
+page raises ``gitlab.exceptions.GitlabOriginError`` and ends the iteration:
+
+.. code-block:: python
+
+   it = gl.projects.list(iterator=True)
+   for project in it:
+       if it.next_link_status == "blocked":
+           print("next page points outside the configured origin")
+       print(project.name)
+
 SSL certificate verification
 ----------------------------
 

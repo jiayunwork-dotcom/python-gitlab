@@ -51,6 +51,15 @@ class RedirectError(GitlabError):
     pass
 
 
+class GitlabOriginError(GitlabError):
+    """Raised when the REST origin guard refuses to send a request.
+
+    The guard is enabled with ``rest_origin_guard=True`` on
+    :class:`gitlab.Gitlab`. The refused request is never sent and this
+    error is never retried.
+    """
+
+
 class GitlabParsingError(GitlabError):
     pass
 
@@ -405,6 +414,7 @@ __all__ = [
     "GitlabMRResetApprovalError",
     "GitlabMarkdownError",
     "GitlabOperationError",
+    "GitlabOriginError",
     "GitlabOwnershipError",
     "GitlabParsingError",
     "GitlabPipelineCancelError",

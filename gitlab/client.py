@@ -47,6 +47,18 @@ _AUTH_CHANGED_MSG = (
     "discarded."
 )
 
+#: Default port per scheme, used to compare request origins when the REST
+#: origin guard is enabled.
+_ORIGIN_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+#: Redirect status codes the REST origin guard follows for GET and HEAD
+#: requests carrying a Location header.
+_ORIGIN_GUARD_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+#: Maximum number of redirect hops a single ``http_request`` call follows
+#: when the REST origin guard is enabled. Retries share the same budget.
+_ORIGIN_GUARD_MAX_HOPS = 3
+
 # Request methods on a ``Gitlab`` instance that must be refused when used
 # through an authentication-bound view whose identity is no longer current.
 _REQUEST_METHODS = frozenset(
@@ -139,6 +151,12 @@ class Gitlab:
             or 52x responses. Defaults to False.
         keep_base_url: keep user-provided base URL for pagination if it
             differs from response headers
+        rest_origin_guard: Only send REST requests to the origin (scheme,
+            host and port) of ``url``. The initial request, retries and
+            redirects are checked; redirects are followed for GET and HEAD
+            requests only, at most 3 hops per request. Refused requests
+            raise :class:`gitlab.exceptions.GitlabOriginError` and are not
+            sent. Defaults to False.
         private_token_rotation: Enable in-place rotation of the private token
             via :meth:`rotate_private_token`. When enabled, only
             ``private_token`` authentication is accepted and both the initial
@@ -169,6 +187,7 @@ class Gitlab:
         user_agent: str = gitlab.const.USER_AGENT,
         retry_transient_errors: bool = False,
         keep_base_url: bool = False,
+        rest_origin_guard: bool = False,
         private_token_rotation: bool = False,
         **kwargs: Any,
     ) -> None:
@@ -181,6 +200,13 @@ class Gitlab:
         self.timeout = timeout
         self.retry_transient_errors = retry_transient_errors
         self.keep_base_url = keep_base_url
+        #: Whether REST requests are restricted to the origin of the base URL
+        self.rest_origin_guard = rest_origin_guard
+        # Precompute the origin every request must match. The base URL is
+        # validated here so that an invalid one fails fast with a ValueError.
+        self._rest_origin: tuple[str, str, int] | None = None
+        if rest_origin_guard:
+            self._rest_origin = self._origin_from_url(self._base_url)
         #: Headers that will be used in request to GitLab
         self.headers = {"User-Agent": user_agent}
 
@@ -778,6 +804,102 @@ class Gitlab:
         return url
 
     @staticmethod
+    def _origin_from_url(url: str) -> tuple[str, str, int]:
+        """Return the ``(scheme, host, port)`` origin of an absolute URL.
+
+        The scheme and host are lowercased and a missing port is replaced
+        with the scheme's default port (80 for HTTP, 443 for HTTPS).
+
+        Raises:
+            ValueError: If ``url`` is not an absolute HTTP(S) URL, has no
+                host, or embeds a username or password.
+        """
+        try:
+            parsed = parse.urlparse(url)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"{url!r} is not a valid URL: {exc}") from exc
+        scheme = parsed.scheme.lower()
+        if scheme not in _ORIGIN_DEFAULT_PORTS:
+            raise ValueError(
+                f"{url!r} is not an absolute HTTP(S) URL: the scheme must "
+                f"be 'http' or 'https'"
+            )
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError(f"{url!r} must not contain a username or password")
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"{url!r} is not an absolute HTTP(S) URL: no host")
+        if port is None:
+            port = _ORIGIN_DEFAULT_PORTS[scheme]
+        return scheme, host.lower(), port
+
+    def _check_request_origin(self, url: str) -> None:
+        """Raise if the REST origin guard forbids requesting ``url``.
+
+        With the guard enabled, only absolute HTTP(S) URLs without embedded
+        credentials whose scheme, host and effective port match the
+        configured base URL may be requested.
+
+        Raises:
+            gitlab.exceptions.GitlabOriginError: If the guard is enabled
+                and ``url`` may not be requested. Nothing is sent.
+        """
+        if not self.rest_origin_guard:
+            return
+        try:
+            origin = self._origin_from_url(url)
+        except ValueError as exc:
+            raise gitlab.exceptions.GitlabOriginError(
+                f"Refused to send request to invalid URL {url!r}: {exc}"
+            ) from exc
+        if origin != self._rest_origin:
+            raise gitlab.exceptions.GitlabOriginError(
+                f"Refused to send request to {url!r}: its origin does not "
+                f"match the configured base URL {self._base_url!r}"
+            )
+
+    def _origin_allows(self, url: str) -> bool:
+        """Return whether the REST origin guard allows requesting ``url``."""
+        try:
+            self._check_request_origin(url)
+        except gitlab.exceptions.GitlabOriginError:
+            return False
+        return True
+
+    def _origin_guard_redirect_url(
+        self, response: requests.Response, verb: str, current_url: str, hops: int
+    ) -> str | None:
+        """Return the validated redirect target for ``response``, if any.
+
+        Only GET and HEAD requests follow 301/302/303/307/308 responses
+        carrying a Location header, keeping the original method. A relative
+        Location is resolved against the URL of the response that carried
+        it.
+
+        Raises:
+            gitlab.exceptions.GitlabOriginError: If a redirect should be
+                followed but its target may not be requested, or the call
+                already followed the maximum number of hops.
+        """
+        if verb.upper() not in ("GET", "HEAD"):
+            return None
+        if response.status_code not in _ORIGIN_GUARD_REDIRECT_STATUSES:
+            return None
+        location = response.headers.get("Location")
+        if not location:
+            return None
+        if hops >= _ORIGIN_GUARD_MAX_HOPS:
+            raise gitlab.exceptions.GitlabOriginError(
+                f"Refused to follow redirect from {response.url!r} to "
+                f"{location!r}: a single request follows at most "
+                f"{_ORIGIN_GUARD_MAX_HOPS} redirects"
+            )
+        target = parse.urljoin(response.url or current_url, location)
+        self._check_request_origin(target)
+        return target
+
+    @staticmethod
     def _check_redirects(result: requests.Response) -> None:
         # Check the requests history to detect 301/302 redirections.
         # If the initial verb is POST or PUT, the redirected request will use a
@@ -846,6 +968,8 @@ class Gitlab:
 
         Raises:
             GitlabHttpError: When the return code is not 2xx
+            GitlabOriginError: When ``rest_origin_guard`` is enabled and
+                the request or one of its redirects may not be sent
         """
         query_data = query_data or {}
         raw_url = self._build_url(path)
@@ -888,6 +1012,13 @@ class Gitlab:
         if extra_headers is not None:
             opts["headers"].update(extra_headers)
 
+        if self.rest_origin_guard:
+            # Reject non same-origin requests before anything is sent, and
+            # take over redirect handling so that every hop is validated
+            # against the configured origin as well.
+            self._check_request_origin(url)
+            opts["allow_redirects"] = False
+
         retry = utils.Retry(
             max_retries=max_retries,
             obey_rate_limit=obey_rate_limit,
@@ -901,6 +1032,14 @@ class Gitlab:
         # delivered or retried.
         auth_generation = self._auth_generation
 
+        # With the origin guard, redirects are followed manually: each hop is
+        # validated before it is sent and one call follows at most
+        # _ORIGIN_GUARD_MAX_HOPS hops, retries included.
+        send_url = url
+        send_params: dict[str, Any] | None = params
+        hops = 0
+        history: list[requests.Response] = []
+
         while True:
             # A retry (including the sleep done by ``Retry``) must still
             # belong to the identity the request was started under. If the
@@ -909,10 +1048,10 @@ class Gitlab:
             try:
                 result = self._backend.http_request(
                     method=verb,
-                    url=url,
+                    url=send_url,
                     json=send_data.json,
                     data=send_data.data,
-                    params=params,
+                    params=send_params,
                     timeout=timeout,
                     verify=verify,
                     stream=streamed,
@@ -933,6 +1072,30 @@ class Gitlab:
                 raise
 
             self._check_auth_generation(auth_generation)
+
+            if self.rest_origin_guard:
+                redirect_url = self._origin_guard_redirect_url(
+                    result.response, verb, send_url, hops
+                )
+                if redirect_url is not None:
+                    # Follow one redirect hop: keep the intermediate response
+                    # for the final response's history and re-issue the
+                    # request unchanged against the validated target. The
+                    # redirect target carries its own query string.
+                    history.append(result.response)
+                    hops += 1
+                    send_url = redirect_url
+                    send_params = None
+                    # Consume and release the connection, like requests does
+                    # when it follows redirects itself.
+                    try:
+                        result.response.content
+                    except requests.exceptions.RequestException:
+                        pass
+                    result.response.close()
+                    continue
+                if history:
+                    result.response.history = history
 
             self._check_redirects(result.response)
 
@@ -1358,6 +1521,10 @@ class GitlabList:
         # Preserve kwargs for subsequent queries
         self._kwargs = kwargs.copy()
 
+        # Set when the REST origin guard refused to fetch the next page.
+        self._origin_blocked = False
+        self._next_url: str | None = None
+
         self._query(url, query_data, **self._kwargs)
         self._get_next = get_next
 
@@ -1392,6 +1559,27 @@ class GitlabList:
             ) from e
 
         self._current = 0
+
+    @property
+    def next_link_status(self) -> str:
+        """Whether the next page may be fetched: "end", "ready" or "blocked".
+
+        "end": the last response had no ``rel="next"`` link. "ready": the
+        next page address, processed with the usual ``keep_base_url``
+        rules, is allowed by the REST origin guard. "blocked": the REST
+        origin guard refuses the next page address, or refused a redirect
+        while fetching it.
+
+        Reading this property never performs network requests and does not
+        consume the current page.
+        """
+        if self._origin_blocked:
+            return "blocked"
+        if self._next_url is None:
+            return "end"
+        if not self._gl._origin_allows(self._next_url):
+            return "blocked"
+        return "ready"
 
     @property
     def current_page(self) -> int:
@@ -1462,7 +1650,17 @@ class GitlabList:
             pass
 
         if self._next_url and self._get_next is True:
-            self._query(self._next_url, **self._kwargs)
+            try:
+                self._query(self._next_url, **self._kwargs)
+            except gitlab.exceptions.GitlabOriginError:
+                # The REST origin guard refused to fetch this page: its
+                # address is not same-origin, or a redirect was rejected on
+                # the way. The refused request is not sent, no items from
+                # this page are delivered, and the iteration ends after the
+                # error is raised.
+                self._origin_blocked = True
+                self._next_url = None
+                raise
             return self.next()
 
         raise StopIteration

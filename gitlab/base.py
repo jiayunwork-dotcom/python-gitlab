@@ -348,6 +348,14 @@ class RESTObjectList(Generic[TObjCls]):
         """The total number of items."""
         return self._list.total
 
+    @property
+    def next_link_status(self) -> str:
+        """Whether the next page may be fetched: "end", "ready" or "blocked".
+
+        See :attr:`gitlab.client.GitlabList.next_link_status`.
+        """
+        return self._list.next_link_status
+
 
 class RESTManager(Generic[TObjCls]):
     """Base class for CRUD operations on objects.
